@@ -1,4 +1,5 @@
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from academics.models import College
@@ -364,4 +365,140 @@ class UserCreateAPITests(APITestCase):
         self.assertEqual(response.status_code, 403)
         self.assertFalse(
             CustomUser.objects.filter(username='unauthorized-user').exists()
+        )
+
+
+class DoctorListAPITests(APITestCase):
+    def setUp(self):
+        self.url = reverse('doctor-list')
+        self.admin_role = self.get_role('admin')
+        self.doctor_role = self.get_role('doctor')
+        self.reviewer_role = self.get_role('reviewer')
+
+    def get_role(self, code):
+        role, _ = Role.objects.get_or_create(
+            code=code, defaults={'name': code}
+        )
+        return role
+
+    def create_user(self, username, full_name, roles=(), **kwargs):
+        user = CustomUser.objects.create_user(
+            username=username,
+            password='test-password',
+            full_name=full_name,
+            **kwargs,
+        )
+        user.roles.add(*roles)
+        return user
+
+    def authenticate_as_admin(self, must_change_password=False):
+        admin = self.create_user(
+            'doctor-list-admin',
+            'مدير النظام',
+            roles=(self.admin_role,),
+            must_change_password=must_change_password,
+        )
+        self.client.force_authenticate(user=admin)
+        return admin
+
+    def test_lists_doctor_and_multiple_role_accounts(self):
+        self.authenticate_as_admin()
+        doctor = self.create_user(
+            'doctor-only', 'دكتور فقط', roles=(self.doctor_role,)
+        )
+        dual_role_doctor = self.create_user(
+            'doctor-reviewer',
+            'دكتور ومراجع',
+            roles=(self.doctor_role, self.reviewer_role),
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            response.data,
+            [
+                {
+                    'id': str(user.pk),
+                    'full_name': user.full_name,
+                    'username': user.username,
+                }
+                for user in sorted(
+                    (doctor, dual_role_doctor),
+                    key=lambda account: (account.full_name, account.username),
+                )
+            ],
+        )
+
+    def test_excludes_users_without_doctor_role(self):
+        self.authenticate_as_admin()
+        self.create_user(
+            'description-manager',
+            'مسؤول توصيف',
+            roles=(self.get_role('description_manager'),),
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data, [])
+
+    def test_excludes_soft_deleted_and_inactive_doctors(self):
+        self.authenticate_as_admin()
+        deleted_doctor = self.create_user(
+            'deleted-doctor', 'دكتور محذوف', roles=(self.doctor_role,)
+        )
+        deleted_doctor.deleted_at = timezone.now()
+        deleted_doctor.save(update_fields=('deleted_at',))
+        self.create_user(
+            'inactive-doctor',
+            'دكتور غير نشط',
+            roles=(self.doctor_role,),
+            is_active=False,
+        )
+        active_doctor = self.create_user(
+            'active-doctor', 'دكتور نشط', roles=(self.doctor_role,)
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            [doctor['id'] for doctor in response.data],
+            [str(active_doctor.pk)],
+        )
+
+    def test_unauthenticated_and_non_admin_users_are_forbidden(self):
+        self.assertEqual(self.client.get(self.url).status_code, 401)
+
+        non_admin = self.create_user(
+            'non-admin-doctor',
+            'دكتور غير مدير',
+            roles=(self.doctor_role,),
+            is_active=True,
+        )
+        self.client.force_authenticate(user=non_admin)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_admin_can_list_doctors_before_changing_password(self):
+        self.authenticate_as_admin(must_change_password=True)
+        doctor = self.create_user(
+            'listed-doctor', 'دكتور بالقائمة', roles=(self.doctor_role,)
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            response.data,
+            [
+                {
+                    'id': str(doctor.pk),
+                    'full_name': doctor.full_name,
+                    'username': doctor.username,
+                }
+            ],
         )

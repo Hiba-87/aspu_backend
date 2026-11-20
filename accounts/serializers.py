@@ -29,6 +29,12 @@ class UserSummarySerializer(serializers.ModelSerializer):
         return list(user.roles.order_by('code').values('code', 'name'))
 
 
+class DoctorListSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ('id', 'full_name', 'username')
+
+
 class LoginSerializer(TokenObtainPairSerializer):
     def validate(self, attrs):
         data = super().validate(attrs)

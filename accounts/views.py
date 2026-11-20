@@ -10,6 +10,7 @@ from .serializers import (
     AccountTokenRefreshSerializer,
     AdminResetPasswordSerializer,
     ChangePasswordSerializer,
+    DoctorListSerializer,
     LoginSerializer,
     UserCreateSerializer,
 )
@@ -80,3 +81,21 @@ class UserCreateView(generics.CreateAPIView):
     )
     required_roles = ('admin',)
     serializer_class = UserCreateSerializer
+
+
+class DoctorListView(generics.ListAPIView):
+    permission_classes = (IsAuthenticated, HasAnyRole)
+    required_roles = ('admin',)
+    serializer_class = DoctorListSerializer
+
+    def get_queryset(self):
+        return (
+            get_user_model()
+            .objects.filter(
+                is_active=True,
+                deleted_at__isnull=True,
+                roles__code='doctor',
+            )
+            .distinct()
+            .order_by('full_name', 'username')
+        )
