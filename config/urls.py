@@ -21,6 +21,7 @@ from accounts.views import UserCreateView
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('api/', include('academics.urls')),
     path('api/users/', UserCreateView.as_view(), name='user-create'),
     path('api/auth/', include('accounts.urls')),
 ]
