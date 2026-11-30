@@ -10,12 +10,19 @@ from rest_framework_simplejwt.settings import api_settings
 from rest_framework_simplejwt.utils import get_md5_hash_password
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from academics.models import College
+from academics.models import College, Track
+from academics.serializers import TrackProfileSerializer
+from assignments.serializers import CourseTeacherReadSerializer
 
 from .models import AcademicProfile, Role
 
 User = get_user_model()
 CREATABLE_ROLE_CODES = {'doctor', 'reviewer', 'description_manager'}
+
+
+def serialized_roles(user):
+    roles = sorted(user.roles.all(), key=lambda role: role.code)
+    return [{'code': role.code, 'name': role.name} for role in roles]
 
 
 class UserSummarySerializer(serializers.ModelSerializer):
@@ -26,13 +33,234 @@ class UserSummarySerializer(serializers.ModelSerializer):
         fields = ('id', 'username', 'full_name', 'roles', 'must_change_password')
 
     def get_roles(self, user):
-        return list(user.roles.order_by('code').values('code', 'name'))
+        return serialized_roles(user)
 
 
 class DoctorListSerializer(serializers.ModelSerializer):
+    roles = serializers.SerializerMethodField()
+    college = serializers.SerializerMethodField()
+    thesis_title = serializers.SerializerMethodField()
+    general_specialization = serializers.SerializerMethodField()
+    specific_specialization = serializers.SerializerMethodField()
+    course_assignments = CourseTeacherReadSerializer(many=True, read_only=True)
+    is_active = serializers.BooleanField(read_only=True)
+
     class Meta:
         model = User
-        fields = ('id', 'full_name', 'username')
+        fields = (
+            'id',
+            'full_name',
+            'username',
+            'roles',
+            'college',
+            'thesis_title',
+            'general_specialization',
+            'specific_specialization',
+            'course_assignments',
+            'is_active',
+        )
+
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get('request')
+        is_admin = (
+            request is not None
+            and request.user.roles.filter(code='admin').exists()
+        )
+        is_description_manager = (
+            request is not None
+            and request.user.roles.filter(code='description_manager').exists()
+        )
+        if not is_admin:
+            fields.pop('roles', None)
+        if (
+            not is_admin
+            and not is_description_manager
+        ):
+            fields.pop('is_active', None)
+        return fields
+
+    def get_roles(self, user):
+        return serialized_roles(user)
+
+    @staticmethod
+    def _get_profile(user):
+        try:
+            return user.academic_profile
+        except AcademicProfile.DoesNotExist:
+            return None
+
+    def get_college(self, user):
+        profile = self._get_profile(user)
+        if profile is None or profile.college is None:
+            return None
+        return ReviewerCollegeSerializer(profile.college).data
+
+    def get_thesis_title(self, user):
+        profile = self._get_profile(user)
+        return profile.thesis_title if profile is not None else ''
+
+    def get_general_specialization(self, user):
+        profile = self._get_profile(user)
+        return profile.general_specialization if profile is not None else ''
+
+    def get_specific_specialization(self, user):
+        profile = self._get_profile(user)
+        return profile.specific_specialization if profile is not None else ''
+
+
+class ReviewerCollegeSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = College
+        fields = ('id', 'name')
+
+
+class CurrentUserSerializer(serializers.ModelSerializer):
+    roles = serializers.SerializerMethodField()
+    college = serializers.SerializerMethodField()
+
+    class Meta:
+        model = User
+        fields = (
+            'id',
+            'username',
+            'full_name',
+            'roles',
+            'college',
+            'must_change_password',
+        )
+
+    def get_roles(self, user):
+        return serialized_roles(user)
+
+    def get_college(self, user):
+        try:
+            profile = user.academic_profile
+        except AcademicProfile.DoesNotExist:
+            return None
+        if profile is None or profile.college is None:
+            return None
+        return ReviewerCollegeSerializer(profile.college).data
+
+
+class ReviewerListSerializer(serializers.ModelSerializer):
+    college = serializers.SerializerMethodField()
+    roles = serializers.SerializerMethodField()
+    is_active = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = User
+        fields = (
+            'id',
+            'full_name',
+            'username',
+            'roles',
+            'college',
+            'is_active',
+        )
+
+    def get_roles(self, user):
+        return serialized_roles(user)
+
+    def get_college(self, user):
+        try:
+            college = user.academic_profile.college
+        except AcademicProfile.DoesNotExist:
+            return None
+        if college is None:
+            return None
+        return ReviewerCollegeSerializer(college).data
+
+
+class ReviewerDetailSerializer(ReviewerListSerializer):
+    thesis_title = serializers.SerializerMethodField()
+    general_specialization = serializers.SerializerMethodField()
+    specific_specialization = serializers.SerializerMethodField()
+    track = serializers.SerializerMethodField()
+
+    class Meta(ReviewerListSerializer.Meta):
+        fields = ReviewerListSerializer.Meta.fields + (
+            'thesis_title',
+            'general_specialization',
+            'specific_specialization',
+            'track',
+        )
+
+    @staticmethod
+    def _get_profile(user):
+        try:
+            return user.academic_profile
+        except AcademicProfile.DoesNotExist:
+            return None
+
+    def get_thesis_title(self, user):
+        profile = self._get_profile(user)
+        return profile.thesis_title if profile is not None else ''
+
+    def get_general_specialization(self, user):
+        profile = self._get_profile(user)
+        return profile.general_specialization if profile is not None else ''
+
+    def get_specific_specialization(self, user):
+        profile = self._get_profile(user)
+        return profile.specific_specialization if profile is not None else ''
+
+    def get_track(self, user):
+        try:
+            track = user.reviewed_track
+        except Track.DoesNotExist:
+            return None
+        return TrackProfileSerializer(track, context=self.context).data
+
+
+class UserManagementSerializer(serializers.ModelSerializer):
+    roles = serializers.SerializerMethodField()
+    college = serializers.SerializerMethodField()
+    thesis_title = serializers.SerializerMethodField()
+    general_specialization = serializers.SerializerMethodField()
+    specific_specialization = serializers.SerializerMethodField()
+
+    class Meta:
+        model = User
+        fields = (
+            'id',
+            'full_name',
+            'username',
+            'roles',
+            'college',
+            'is_active',
+            'thesis_title',
+            'general_specialization',
+            'specific_specialization',
+        )
+
+    def get_roles(self, user):
+        return serialized_roles(user)
+
+    def get_college(self, user):
+        profile = self._get_profile(user)
+        if profile is None or profile.college is None:
+            return None
+        return ReviewerCollegeSerializer(profile.college).data
+
+    def get_thesis_title(self, user):
+        profile = self._get_profile(user)
+        return profile.thesis_title if profile is not None else ''
+
+    def get_general_specialization(self, user):
+        profile = self._get_profile(user)
+        return profile.general_specialization if profile is not None else ''
+
+    def get_specific_specialization(self, user):
+        profile = self._get_profile(user)
+        return profile.specific_specialization if profile is not None else ''
+
+    @staticmethod
+    def _get_profile(user):
+        try:
+            return user.academic_profile
+        except AcademicProfile.DoesNotExist:
+            return None
 
 
 class LoginSerializer(TokenObtainPairSerializer):
@@ -97,15 +325,14 @@ class ChangePasswordSerializer(serializers.Serializer):
     def validate(self, attrs):
         user = self.context['request'].user
         if not user.must_change_password:
-            current_password = attrs.get('current_password')
-            if not current_password:
-                raise serializers.ValidationError({
-                    'current_password': 'أدخل كلمة المرور الحالية.'
-                })
-            if not user.check_password(current_password):
-                raise serializers.ValidationError({
-                    'current_password': 'كلمة المرور الحالية غير صحيحة.'
-                })
+            raise serializers.ValidationError(
+                'لا يوجد تغيير إجباري لكلمة المرور لهذا الحساب.'
+            )
+        current_password = attrs.get('current_password')
+        if current_password and not user.check_password(current_password):
+            raise serializers.ValidationError({
+                'current_password': 'كلمة المرور الحالية غير صحيحة.'
+            })
         return attrs
 
 
@@ -225,3 +452,156 @@ class UserCreateSerializer(serializers.Serializer):
             'general_specialization': profile.general_specialization,
             'specific_specialization': profile.specific_specialization,
         }
+
+
+class UserUpdateSerializer(serializers.Serializer):
+    full_name = serializers.CharField(max_length=150, required=False)
+    username = serializers.CharField(
+        max_length=150,
+        required=False,
+        validators=User._meta.get_field('username').validators,
+    )
+    roles = serializers.ListField(
+        child=serializers.CharField(), required=False, allow_empty=False
+    )
+    college = serializers.PrimaryKeyRelatedField(
+        queryset=College.objects.filter(deleted_at__isnull=True),
+        required=False,
+        allow_null=True,
+    )
+    thesis_title = serializers.CharField(
+        required=False, allow_blank=True
+    )
+    general_specialization = serializers.CharField(
+        max_length=200, required=False, allow_blank=True
+    )
+    specific_specialization = serializers.CharField(
+        max_length=200, required=False, allow_blank=True
+    )
+
+    def to_internal_value(self, data):
+        if hasattr(data, 'keys'):
+            unknown_fields = set(data.keys()) - set(self.fields)
+            if unknown_fields:
+                raise serializers.ValidationError({
+                    field: 'هذا الحقل غير مدعوم.'
+                    for field in sorted(unknown_fields)
+                })
+        return super().to_internal_value(data)
+
+    def validate_username(self, value):
+        users = User._default_manager.filter(username=value)
+        if self.instance is not None:
+            users = users.exclude(pk=self.instance.pk)
+        if users.exists():
+            raise serializers.ValidationError('اسم المستخدم مستخدم مسبقاً.')
+        return value
+
+    def validate_roles(self, value):
+        if len(value) != len(set(value)):
+            raise serializers.ValidationError('لا يمكن تكرار الدور.')
+
+        invalid_codes = set(value) - CREATABLE_ROLE_CODES - {'admin'}
+        if invalid_codes:
+            raise serializers.ValidationError(
+                f'الأدوار غير صحيحة: {", ".join(sorted(invalid_codes))}.'
+            )
+
+        roles = list(Role.objects.filter(code__in=value))
+        existing_codes = {role.code for role in roles}
+        invalid_codes = set(value) - existing_codes
+        if invalid_codes:
+            raise serializers.ValidationError(
+                f'الأدوار غير صحيحة: {", ".join(sorted(invalid_codes))}.'
+            )
+        return roles
+
+    def validate(self, attrs):
+        instance = self.instance
+        current_roles = list(instance.roles.all())
+        roles = attrs.get('roles', current_roles)
+        role_codes = {role.code for role in roles}
+
+        current_role_codes = {role.code for role in current_roles}
+        if 'admin' not in current_role_codes and 'admin' in role_codes:
+            raise serializers.ValidationError({
+                'roles': 'لا يمكن منح دور مدير النظام لحساب قائم.'
+            })
+        if (
+            'admin' in current_role_codes
+            and 'admin' not in role_codes
+            and User._default_manager.filter(
+                is_active=True,
+                deleted_at__isnull=True,
+                roles__code='admin',
+            ).distinct().count() <= 1
+        ):
+            raise serializers.ValidationError({
+                'roles': 'لا يمكن إزالة دور مدير النظام من حساب الإدارة الوحيد.'
+            })
+
+        profile = self._get_profile(instance)
+        college = attrs.get(
+            'college', profile.college if profile is not None else None
+        )
+        if role_codes.intersection({'doctor', 'reviewer'}) and college is None:
+            raise serializers.ValidationError({
+                'college': 'الكلية مطلوبة للدكتور والمراجع الأكاديمي.'
+            })
+
+        if 'doctor' in role_codes:
+            academic_fields = (
+                'thesis_title',
+                'general_specialization',
+                'specific_specialization',
+            )
+            missing_fields = []
+            for field in academic_fields:
+                value = attrs.get(
+                    field, getattr(profile, field, '') if profile else ''
+                )
+                if not value.strip():
+                    missing_fields.append(field)
+            if missing_fields:
+                raise serializers.ValidationError({
+                    field: 'هذا الحقل مطلوب للدكتور.'
+                    for field in missing_fields
+                })
+
+        return attrs
+
+    @staticmethod
+    def _get_profile(user):
+        try:
+            return user.academic_profile
+        except AcademicProfile.DoesNotExist:
+            return None
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        roles = validated_data.pop('roles', None)
+        profile_fields = {
+            field: validated_data.pop(field)
+            for field in (
+                'college',
+                'thesis_title',
+                'general_specialization',
+                'specific_specialization',
+            )
+            if field in validated_data
+        }
+
+        for field in ('full_name', 'username'):
+            if field in validated_data:
+                setattr(instance, field, validated_data[field])
+        if validated_data:
+            instance.save(update_fields=tuple(validated_data))
+        if roles is not None:
+            instance.roles.set(roles)
+
+        if profile_fields:
+            profile, _ = AcademicProfile.objects.get_or_create(user=instance)
+            for field, value in profile_fields.items():
+                setattr(profile, field, value)
+            profile.save(update_fields=tuple(profile_fields))
+        return instance

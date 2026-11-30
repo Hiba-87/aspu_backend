@@ -35,7 +35,11 @@ class BloomVerb(models.Model):
     )
     verb = models.CharField(max_length=100, verbose_name='الفعل')
     normalized_verb = models.CharField(
-        max_length=100, unique=True, editable=False, verbose_name='الفعل بعد التطبيع'
+        max_length=100, editable=False, verbose_name='الفعل بعد التطبيع'
+    )
+    is_active = models.BooleanField(
+        default=True,
+        verbose_name='فعال للاختيار في التوصيف',
     )
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
@@ -46,10 +50,19 @@ class BloomVerb(models.Model):
         verbose_name = 'فعل بلوم'
         verbose_name_plural = 'أفعال بلوم'
         ordering = ['level', 'verb']
+        constraints = [
+            models.UniqueConstraint(
+                fields=('level', 'normalized_verb'),
+                name='uq_bloom_verb_per_level',
+            )
+        ]
 
     def clean(self):
         self.normalized_verb = normalize_arabic(self.verb)
-        clash = BloomVerb.objects.filter(normalized_verb=self.normalized_verb).exclude(pk=self.pk)
+        clash = BloomVerb.objects.filter(
+            level_id=self.level_id,
+            normalized_verb=self.normalized_verb,
+        ).exclude(pk=self.pk)
         if clash.exists():
             raise ValidationError({'verb': 'هذا الفعل موجود مسبقاً (قد يكون بتشكيل أو همزة مختلفة).'})
 

@@ -17,13 +17,37 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import include, path
 
-from accounts.views import DoctorListView, UserCreateView
+from accounts.views import (
+    DoctorDetailView,
+    DoctorListView,
+    ReviewerDetailView,
+    ReviewerListView,
+    UserDetailView,
+    UserListCreateView,
+)
 
 urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/', include('academics.urls')),
     path('api/', include('assignments.urls')),
+    path('api/', include('descriptions.urls')),
+    path(
+        'api/doctors/<uuid:doctor_id>/',
+        DoctorDetailView.as_view(),
+        name='doctor-detail',
+    ),
     path('api/doctors/', DoctorListView.as_view(), name='doctor-list'),
-    path('api/users/', UserCreateView.as_view(), name='user-create'),
+    path(
+        'api/reviewers/<uuid:reviewer_id>/',
+        ReviewerDetailView.as_view(),
+        name='reviewer-detail',
+    ),
+    path('api/reviewers/', ReviewerListView.as_view(), name='reviewer-list'),
+    path('api/users/', UserListCreateView.as_view(), name='user-create'),
+    path(
+        'api/users/<uuid:user_id>/',
+        UserDetailView.as_view(),
+        name='user-college-update',
+    ),
     path('api/auth/', include('accounts.urls')),
 ]
