@@ -157,6 +157,7 @@ class AuthenticationAPITests(APITestCase):
             must_change_password=True,
         )
         user.roles.add(self.doctor_role, self.reviewer_role)
+        user.roles.add(self.admin_role)
         AcademicProfile.objects.create(
             user=user,
             college=college,
@@ -171,6 +172,9 @@ class AuthenticationAPITests(APITestCase):
         self.assertEqual(me_response.status_code, 200, me_response.data)
         self.assertTrue(me_response.data['must_change_password'])
         self.assertEqual(self.client.get(self.courses_url).status_code, 403)
+        self.assertEqual(
+            self.client.get(reverse('user-create')).status_code, 403
+        )
 
         change_response = self.client.post(
             self.change_password_url,
@@ -186,8 +190,11 @@ class AuthenticationAPITests(APITestCase):
         self.authorize(updated_tokens['access'])
         self.assertEqual(self.client.get(self.courses_url).status_code, 200)
         self.assertEqual(
+            self.client.get(reverse('user-create')).status_code, 200
+        )
+        self.assertEqual(
             set(user.roles.values_list('code', flat=True)),
-            {'doctor', 'reviewer'},
+            {'admin', 'doctor', 'reviewer'},
         )
 
     def test_only_admin_role_can_reset_password_and_reset_revokes_refresh(self):
@@ -213,6 +220,9 @@ class AuthenticationAPITests(APITestCase):
         )
 
         self.authorize(admin_tokens['access'])
+        self.assertEqual(
+            self.client.get(reverse('user-create')).status_code, 200
+        )
         response = self.client.post(
             reset_url, {'new_password': 'temporary'}, format='json'
         )
@@ -297,11 +307,10 @@ class AuthenticationAPITests(APITestCase):
         self.assertTrue(admin.check_password('initial'))
         self.assertFalse(admin.must_change_password)
 
-    def test_admin_forced_to_change_password_can_reset_password(self):
+    def test_admin_forced_to_change_password_must_change_before_reset(self):
         admin = self.create_user('forced-admin', must_change_password=True)
         admin.roles.add(self.admin_role)
         target = self.create_user('forced-target')
-        original_admin_password = admin.password
         admin_tokens = self.login('forced-admin', 'initial')
         self.authorize(admin_tokens['access'])
 
@@ -310,11 +319,30 @@ class AuthenticationAPITests(APITestCase):
             {'new_password': 'temporary'},
             format='json',
         )
-        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.status_code, 403, response.data)
+        target.refresh_from_db()
+        self.assertFalse(target.check_password('temporary'))
+
+        change_response = self.client.post(
+            self.change_password_url,
+            {'new_password': 'updated-admin'},
+            format='json',
+        )
+        self.assertEqual(change_response.status_code, 200, change_response.data)
         admin.refresh_from_db()
-        self.assertTrue(admin.must_change_password)
-        self.assertEqual(admin.password, original_admin_password)
-        self.assertTrue(admin.check_password('initial'))
+        self.assertFalse(admin.must_change_password)
+
+        self.client.credentials()
+        updated_tokens = self.login('forced-admin', 'updated-admin')
+        self.authorize(updated_tokens['access'])
+        response = self.client.post(
+            reverse('accounts:reset-password', kwargs={'user_id': target.id}),
+            {'new_password': 'temporary'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        target.refresh_from_db()
+        self.assertTrue(target.must_change_password)
 
     def test_admin_can_complete_password_change_when_change_is_forced(self):
         admin = self.create_user(
@@ -324,6 +352,10 @@ class AuthenticationAPITests(APITestCase):
         admin.roles.add(self.admin_role)
         tokens = self.login('admin-forced-change', 'initial')
         self.authorize(tokens['access'])
+        self.assertEqual(self.client.get(self.me_url).status_code, 200)
+        self.assertEqual(
+            self.client.get(reverse('user-create')).status_code, 403
+        )
 
         response = self.client.post(
             self.change_password_url,
@@ -335,6 +367,11 @@ class AuthenticationAPITests(APITestCase):
         admin.refresh_from_db()
         self.assertFalse(admin.must_change_password)
         self.assertTrue(admin.check_password('updated-admin'))
+
+        self.client.credentials()
+        updated_tokens = self.login('admin-forced-change', 'updated-admin')
+        self.authorize(updated_tokens['access'])
+        self.assertEqual(self.client.get(reverse('user-create')).status_code, 200)
 
 
 class UserCreateAPITests(APITestCase):
@@ -661,7 +698,7 @@ class DoctorListAPITests(APITestCase):
 
         self.assertEqual(response.status_code, 403)
 
-    def test_admin_can_list_doctors_before_changing_password(self):
+    def test_admin_cannot_list_doctors_before_changing_password(self):
         self.authenticate_as_admin(must_change_password=True)
         doctor = self.create_user(
             'listed-doctor', 'دكتور بالقائمة', roles=(self.doctor_role,)
@@ -669,11 +706,7 @@ class DoctorListAPITests(APITestCase):
 
         response = self.client.get(self.url)
 
-        self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(len(response.data), 1)
-        self.assertEqual(response.data[0]['id'], str(doctor.pk))
-        self.assertEqual(response.data[0]['course_assignments'], [])
-        self.assertTrue(response.data[0]['is_active'])
+        self.assertEqual(response.status_code, 403, response.data)
 
     def test_admin_can_read_doctor_profile_with_academic_data_and_assignments(self):
         self.authenticate_as_admin()
@@ -926,7 +959,7 @@ class ReviewerListAPITests(APITestCase):
             'reviewer-list-admin',
             'مدير النظام',
             roles=(self.admin_role,),
-            must_change_password=True,
+            must_change_password=False,
         )
         self.client.force_authenticate(user=admin)
 
@@ -1186,7 +1219,7 @@ class ReviewerCollegeUpdateAPITests(APITestCase):
             'reviewer-college-admin',
             'مدير النظام',
             (self.admin_role,),
-            must_change_password=True,
+            must_change_password=False,
         )
         self.client.force_authenticate(user=self.admin)
 
@@ -1346,7 +1379,7 @@ class UserManagementAPITests(APITestCase):
             'user-management-admin',
             'مدير النظام',
             roles=(self.admin_role,),
-            must_change_password=True,
+            must_change_password=False,
         )
         self.client.force_authenticate(user=self.admin)
 
@@ -1644,7 +1677,7 @@ class UserManagementAPITests(APITestCase):
         doctor.refresh_from_db()
         self.assertIsNone(doctor.deleted_at)
 
-    def test_management_endpoints_require_admin_and_admin_can_create_before_password_change(self):
+    def test_management_endpoints_require_admin_and_forced_change_blocks_admin(self):
         self.client.force_authenticate(user=None)
         self.assertEqual(self.client.get(self.list_url).status_code, 401)
 
@@ -1668,6 +1701,8 @@ class UserManagementAPITests(APITestCase):
             403,
         )
 
+        self.admin.must_change_password = True
+        self.admin.save(update_fields=('must_change_password',))
         self.client.force_authenticate(user=self.admin)
         response = self.client.post(
             self.list_url,
@@ -1679,7 +1714,12 @@ class UserManagementAPITests(APITestCase):
             },
             format='json',
         )
-        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertFalse(
+            CustomUser.objects.filter(
+                username='manager-created-with-admin-password-pending'
+            ).exists()
+        )
 
 
 class DjangoAdminPasswordAccessTests(APITestCase):

@@ -5,6 +5,8 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 
+from .workflow_context import _submission_workflow_write_allowed
+
 
 def normalize_arabic(text):
     """يوحّد صيغة النص العربي لمنع تكرار الفعل: يزيل التشكيل والتطويل ويوحّد الهمزات."""
@@ -82,7 +84,7 @@ class SpecSubmissionStatus(models.TextChoices):
 
 
 class SpecSubmissionQuerySet(models.QuerySet):
-    mutable_fields = {
+    workflow_fields = {
         'status',
         'decided_by',
         'decided_by_id',
@@ -94,17 +96,27 @@ class SpecSubmissionQuerySet(models.QuerySet):
     def bulk_create(self, objs, *args, **kwargs):
         if kwargs.get('update_conflicts'):
             raise ValidationError('لا يمكن استخدام الإدراج المتعارض لتعديل نسخة محفوظة.')
-        return super().bulk_create(objs, *args, **kwargs)
+        raise ValidationError(
+            'لا يمكن إنشاء نسخ التوصيف باستخدام bulk_create؛ استخدم مسار دورة العمل.'
+        )
 
     def update(self, **kwargs):
-        if not set(kwargs).issubset(self.mutable_fields):
-            raise ValidationError('يمكن تحديث حقول قرار المراجعة فقط.')
-        return super().update(**kwargs)
+        if set(kwargs).intersection(self.workflow_fields):
+            raise ValidationError(
+                'لا يمكن تغيير حالة النسخة أو قرار المراجع عبر QuerySet.update().'
+            )
+        raise ValidationError(
+            'استخدم مسار دورة العمل لتغيير بيانات نسخة التوصيف.'
+        )
 
     def bulk_update(self, objs, fields, batch_size=None):
-        if not set(fields).issubset(self.mutable_fields - {'decided_by_id'}):
-            raise ValidationError('يمكن تحديث حقول قرار المراجعة فقط.')
-        return super().bulk_update(objs, fields, batch_size=batch_size)
+        if set(fields).intersection(self.workflow_fields):
+            raise ValidationError(
+                'لا يمكن تغيير حالة النسخة أو قرار المراجع عبر bulk_update().'
+            )
+        raise ValidationError(
+            'استخدم مسار دورة العمل لتغيير بيانات نسخة التوصيف.'
+        )
 
     def delete(self):
         raise ValidationError('لا يمكن حذف نسخة التوصيف.')
@@ -163,10 +175,18 @@ class SpecSubmission(models.Model):
         'exam_template',
         'created_at',
     )
+    WORKFLOW_FIELDS = (
+        'status',
+        'decided_by_id',
+        'decided_at',
+        'review_note',
+        'cancel_reason',
+    )
 
     class Meta:
         verbose_name = 'نسخة توصيف'
         verbose_name_plural = 'نسخ التوصيف'
+        base_manager_name = 'objects'
         constraints = [
             models.UniqueConstraint(
                 fields=['course'],
@@ -204,9 +224,21 @@ class SpecSubmission(models.Model):
         using = kwargs.get('using') or self._state.db or 'default'
         existing = type(self)._default_manager.using(using).filter(
             pk=self.pk
-        ).values(*self.IMMUTABLE_FIELDS).first()
+        ).values(*self.IMMUTABLE_FIELDS, *self.WORKFLOW_FIELDS).first()
         if existing is None and not self._state.adding:
             raise ValidationError('لا يمكن تغيير معرّف نسخة التوصيف أو حفظ نسخة محذوفة.')
+        if existing is None:
+            if (
+                not _submission_workflow_write_allowed()
+                or self.status != SpecSubmissionStatus.SUBMITTED
+                or self.decided_by_id is not None
+                or self.decided_at is not None
+                or self.review_note
+                or self.cancel_reason
+            ):
+                raise ValidationError(
+                    'يجب إنشاء النسخة بحالة submitted ودون بيانات قرار.'
+                )
         if existing is not None:
             changed_fields = [
                 field for field in self.IMMUTABLE_FIELDS
@@ -215,6 +247,27 @@ class SpecSubmission(models.Model):
             if changed_fields:
                 raise ValidationError(
                     'لا يمكن تعديل محتوى نسخة التوصيف أو تاريخ إنشائها بعد حفظها.'
+                )
+            update_fields = kwargs.get('update_fields')
+            persisted_workflow_fields = set(self.WORKFLOW_FIELDS)
+            if update_fields is not None:
+                update_fields = set(update_fields)
+                kwargs['update_fields'] = update_fields
+                persisted_workflow_fields = {
+                    field for field in self.WORKFLOW_FIELDS
+                    if field in update_fields
+                    or field.removesuffix('_id') in update_fields
+                }
+            changed_workflow_fields = [
+                field for field in persisted_workflow_fields
+                if getattr(self, field) != existing[field]
+            ]
+            if (
+                changed_workflow_fields
+                and not _submission_workflow_write_allowed()
+            ):
+                raise ValidationError(
+                    'لا يمكن تغيير حالة النسخة أو قرار المراجع خارج مسار دورة العمل.'
                 )
         super().save(*args, **kwargs)
 

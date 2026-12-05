@@ -46,6 +46,11 @@ class SpecSubmissionAdmin(admin.ModelAdmin):
         'teaching_method',
         'exam_template',
         'created_at',
+        'status',
+        'decided_by',
+        'decided_at',
+        'review_note',
+        'cancel_reason',
     )
 
     def has_add_permission(self, request):

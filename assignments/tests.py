@@ -5,6 +5,8 @@ from rest_framework.test import APITestCase
 from accounts.models import CustomUser, Role
 from academics.models import College, Course, CourseLevel, SpecState, Track
 from descriptions.models import SpecSubmission, SpecSubmissionStatus
+from descriptions.services import record_submission_decision
+from descriptions.workflow_context import _allow_submission_workflow_write
 
 from .models import AssignmentType, CourseTeacher
 
@@ -24,7 +26,7 @@ class CourseAssignmentAPITests(APITestCase):
             'assignment-admin',
             'مدير التكليفات',
             ['admin'],
-            must_change_password=True,
+            must_change_password=False,
         )
         self.doctor = self.create_user(
             'assignment-doctor',
@@ -419,29 +421,34 @@ class CourseAssignmentAPITests(APITestCase):
             doctor=self.other_doctor,
             assignment_type=AssignmentType.VIEWER,
         )
-        submission = SpecSubmission.objects.create(
-            course=self.course,
-            cycle_no=1,
-            attempt_no=1,
-            author=self.doctor,
-            knowledge_measure='قياس المعرفة',
-            skill_measure='قياس المهارة',
-            competency_measure='قياس الكفاية',
-            teaching_method='طريقة التدريس',
-            exam_template='قالب الامتحان',
-            status=SpecSubmissionStatus.ACCEPTED,
-        )
+        self.track.reviewer = self.doctor
+        self.track.save(update_fields=('reviewer',))
+        with _allow_submission_workflow_write():
+            submission = SpecSubmission.objects.create(
+                course=self.course,
+                cycle_no=1,
+                attempt_no=1,
+                author=self.doctor,
+                knowledge_measure='قياس المعرفة',
+                skill_measure='قياس المهارة',
+                competency_measure='قياس الكفاية',
+                teaching_method='طريقة التدريس',
+                exam_template='قالب الامتحان',
+            )
         self.course.current_submission = submission
-        self.course.accepted_submission = submission
-        self.course.spec_state = SpecState.ACCEPTED
+        self.course.spec_state = SpecState.PENDING
         self.course.cycle_no = 1
         self.course.save(
             update_fields=(
                 'current_submission',
-                'accepted_submission',
                 'spec_state',
                 'cycle_no',
             )
+        )
+        record_submission_decision(
+            submission_id=submission.pk,
+            decision=SpecSubmissionStatus.ACCEPTED,
+            reviewer=self.doctor,
         )
 
         response = self.client.post(

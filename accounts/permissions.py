@@ -8,8 +8,6 @@ class PasswordChangeNotRequired(BasePermission):
         user = request.user
         if not user.is_authenticated:
             return True
-        if user.roles.filter(code='admin').exists():
-            return True
         return not getattr(user, 'must_change_password', False)
 
 
@@ -48,11 +46,12 @@ class IsAdminOrReadOnlyScoped(BasePermission):
         if not user or not user.is_authenticated:
             return False
 
+        if not PasswordChangeNotRequired().has_permission(request, view):
+            return False
+
         user_roles = set(user.roles.values_list('code', flat=True))
         if 'admin' in user_roles:
             return True
-        if not PasswordChangeNotRequired().has_permission(request, view):
-            return False
 
         if request.method in SAFE_METHODS:
             allowed_read_roles = getattr(

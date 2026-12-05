@@ -1,6 +1,8 @@
 from importlib import import_module
+from unittest.mock import patch
 
 from django.apps import apps
+from django.core.exceptions import ValidationError
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APITestCase
@@ -24,6 +26,7 @@ from descriptions.models import (
     SpecSubmission,
     SpecSubmissionStatus,
 )
+from descriptions.workflow_context import _allow_submission_workflow_write
 
 
 class BloomLevelAPITests(APITestCase):
@@ -176,17 +179,18 @@ class BloomLevelAPITests(APITestCase):
             track=track,
             level=course_level,
         )
-        submission = SpecSubmission.objects.create(
-            course=course,
-            cycle_no=1,
-            attempt_no=1,
-            author=self.doctor,
-            knowledge_measure='اختبار',
-            skill_measure='تطبيق',
-            competency_measure='مشروع',
-            teaching_method='محاضرة',
-            exam_template='أسئلة',
-        )
+        with _allow_submission_workflow_write():
+            submission = SpecSubmission.objects.create(
+                course=course,
+                cycle_no=1,
+                attempt_no=1,
+                author=self.doctor,
+                knowledge_measure='اختبار',
+                skill_measure='تطبيق',
+                competency_measure='مشروع',
+                teaching_method='محاضرة',
+                exam_template='أسئلة',
+            )
         outcome = SpecOutcome.objects.create(
             submission=submission,
             category=SpecOutcomeCategory.KNOWLEDGE,
@@ -441,11 +445,13 @@ class CourseSpecificationAPITests(APITestCase):
         )
         self.assertEqual(first_response.status_code, 201, first_response.data)
         first = SpecSubmission.objects.get(pk=first_response.data['id'])
-        first.status = SpecSubmissionStatus.REJECTED
-        first.review_note = 'أكمل توضيح مخرجات المعرفة.'
-        first.save(update_fields=('status', 'review_note'))
-        self.course.spec_state = SpecState.REJECTED
-        self.course.save(update_fields=('spec_state',))
+        self.authenticate(self.reviewer)
+        rejection = self.client.post(
+            self.reject_url(first),
+            {'review_note': 'أكمل توضيح مخرجات المعرفة.'},
+            format='json',
+        )
+        self.assertEqual(rejection.status_code, 200, rejection.data)
 
         response = self.client.get(self.url)
 
@@ -880,8 +886,6 @@ class CourseSpecificationAPITests(APITestCase):
         )
         self.assertEqual(accept_response.status_code, 200, accept_response.data)
 
-        self.admin.must_change_password = True
-        self.admin.save(update_fields=('must_change_password',))
         self.authenticate(self.admin)
         reopen_response = self.client.post(self.reopen_url, {}, format='json')
         self.assertEqual(reopen_response.status_code, 200, reopen_response.data)
@@ -1019,6 +1023,7 @@ class CourseSpecificationAPITests(APITestCase):
         self.assertEqual(submission.review_note, 'يجب استكمال المخرجات')
         self.assertEqual(submission.decided_by_id, self.reviewer.pk)
         self.assertIsNotNone(submission.decided_at)
+        self.course.refresh_from_db()
         self.assertEqual(self.course.spec_state, SpecState.REJECTED)
         self.assertIsNone(self.course.accepted_submission_id)
         self.assertEqual(self.course.current_submission_id, current_submission_id)
@@ -1079,28 +1084,148 @@ class CourseSpecificationAPITests(APITestCase):
     def test_non_submitted_submission_cannot_receive_another_decision(self):
         submission = self.create_submitted_specification()
         self.authenticate(self.reviewer)
+        accepted = self.client.post(
+            self.accept_url(submission), {}, format='json'
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        for url, payload in (
+            (self.accept_url(submission), {}),
+            (self.reject_url(submission), {'review_note': 'رفض جديد'}),
+        ):
+            response = self.client.post(url, payload, format='json')
+            self.assertEqual(response.status_code, 409, response.data)
 
-        for state, review_note in (
-            (SpecSubmissionStatus.ACCEPTED, ''),
-            (SpecSubmissionStatus.REJECTED, 'سبب الرفض'),
-            (SpecSubmissionStatus.CANCELLED, ''),
+        self.authenticate(self.admin)
+        reopened = self.client.post(self.reopen_url, {}, format='json')
+        self.assertEqual(reopened.status_code, 200, reopened.data)
+        self.authenticate(self.doctor)
+        second_response = self.client.post(
+            self.url, self.payload(), format='json'
+        )
+        self.assertEqual(second_response.status_code, 201, second_response.data)
+        rejected = SpecSubmission.objects.get(pk=second_response.data['id'])
+        self.authenticate(self.reviewer)
+        response = self.client.post(
+            self.reject_url(rejected),
+            {'review_note': 'سبب الرفض'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        for url, payload in (
+            (self.accept_url(rejected), {}),
+            (self.reject_url(rejected), {'review_note': 'رفض جديد'}),
+        ):
+            response = self.client.post(url, payload, format='json')
+            self.assertEqual(response.status_code, 409, response.data)
+
+    def test_submission_workflow_fields_cannot_be_changed_with_model_save(self):
+        submission = self.create_submitted_specification()
+        changes = (
+            ('status', SpecSubmissionStatus.ACCEPTED),
+            ('decided_by', self.reviewer),
+            ('decided_at', timezone.now()),
+            ('review_note', 'قرار مباشر'),
+            ('cancel_reason', 'إلغاء مباشر'),
+        )
+        for field, value in changes:
+            with self.subTest(field=field):
+                submission.refresh_from_db()
+                setattr(submission, field, value)
+                with self.assertRaises(ValidationError):
+                    submission.save(update_fields=(field,))
+                submission.refresh_from_db()
+                self.assertEqual(submission.status, SpecSubmissionStatus.SUBMITTED)
+                self.assertIsNone(submission.decided_by_id)
+                self.assertIsNone(submission.decided_at)
+                self.assertEqual(submission.review_note, '')
+                self.assertEqual(submission.cancel_reason, '')
+
+    def test_submission_workflow_fields_cannot_be_changed_with_queryset_updates(self):
+        submission = self.create_submitted_specification()
+        updates = (
+            {'status': SpecSubmissionStatus.ACCEPTED},
+            {'decided_by': self.reviewer},
+            {'decided_at': timezone.now()},
+            {'review_note': 'قرار مباشر'},
+            {'cancel_reason': 'إلغاء مباشر'},
+        )
+        for values in updates:
+            with self.subTest(values=tuple(values)):
+                for manager in (SpecSubmission.objects, SpecSubmission._base_manager):
+                    with self.assertRaises(ValidationError):
+                        manager.filter(pk=submission.pk).update(**values)
+                submission.refresh_from_db()
+                self.assertEqual(submission.status, SpecSubmissionStatus.SUBMITTED)
+                self.assertIsNone(submission.decided_by_id)
+
+    def test_submission_workflow_fields_cannot_be_changed_with_bulk_update(self):
+        submission = self.create_submitted_specification()
+        values = (
+            ('status', SpecSubmissionStatus.ACCEPTED),
+            ('decided_by', self.reviewer),
+            ('decided_at', timezone.now()),
+            ('review_note', 'قرار مباشر'),
+            ('cancel_reason', 'إلغاء مباشر'),
+        )
+        for field, value in values:
+            with self.subTest(field=field):
+                submission.refresh_from_db()
+                setattr(submission, field, value)
+                with self.assertRaises(ValidationError):
+                    SpecSubmission.objects.bulk_update([submission], [field])
+                submission.refresh_from_db()
+                self.assertEqual(submission.status, SpecSubmissionStatus.SUBMITTED)
+                self.assertIsNone(submission.decided_by_id)
+
+    def test_bulk_create_cannot_insert_submissions(self):
+        submission = self.create_submitted_specification()
+        for state in (
+            SpecSubmissionStatus.SUBMITTED,
+            SpecSubmissionStatus.ACCEPTED,
         ):
             with self.subTest(state=state):
-                SpecSubmission.objects.filter(pk=submission.pk).update(
-                    status=state,
-                    review_note=review_note,
-                )
-                for url, payload in (
-                    (self.accept_url(submission), {}),
-                    (self.reject_url(submission), {'review_note': 'رفض جديد'}),
-                ):
-                    response = self.client.post(url, payload, format='json')
-                    self.assertEqual(response.status_code, 409, response.data)
+                candidate = SpecSubmission.objects.get(pk=submission.pk)
+                candidate.pk = None
+                candidate.status = state
+                with self.assertRaises(ValidationError):
+                    SpecSubmission.objects.bulk_create([candidate])
 
-                SpecSubmission.objects.filter(pk=submission.pk).update(
-                    status=SpecSubmissionStatus.SUBMITTED,
-                    review_note='',
+    def test_model_save_cannot_create_a_submission_outside_the_workflow(self):
+        with self.assertRaises(ValidationError):
+            SpecSubmission.objects.create(
+                course=self.course,
+                cycle_no=2,
+                attempt_no=1,
+                author=self.doctor,
+                knowledge_measure='اختبار',
+                skill_measure='تطبيق',
+                competency_measure='مشروع',
+                teaching_method='محاضرة',
+                exam_template='أسئلة',
+            )
+
+    def test_failed_decision_rolls_back_submission_and_course_state(self):
+        submission = self.create_submitted_specification()
+        original_save = SpecSubmission.save
+
+        def save_then_fail(instance, *args, **kwargs):
+            original_save(instance, *args, **kwargs)
+            raise RuntimeError('simulated failure after submission decision save')
+
+        self.authenticate(self.reviewer)
+        with patch.object(SpecSubmission, 'save', save_then_fail):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    self.accept_url(submission), {}, format='json'
                 )
+
+        submission.refresh_from_db()
+        self.course.refresh_from_db()
+        self.assertEqual(submission.status, SpecSubmissionStatus.SUBMITTED)
+        self.assertIsNone(submission.decided_by_id)
+        self.assertEqual(self.course.spec_state, SpecState.PENDING)
+        self.assertEqual(self.course.current_submission_id, submission.pk)
+        self.assertIsNone(self.course.accepted_submission_id)
 
     def test_rejected_version_remains_unchanged_after_doctor_resubmits(self):
         rejected = self.create_submitted_specification()

@@ -1,7 +1,6 @@
 from django.db import IntegrityError, transaction
 from django.db.models import Max
 from django.shortcuts import get_object_or_404
-from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
@@ -29,18 +28,14 @@ from .serializers import (
     SpecSubmissionReadSerializer,
     SpecSubmissionWriteSerializer,
 )
+from .services import record_submission_decision
+from .workflow_context import _allow_submission_workflow_write
 
 
 class SpecificationConflict(APIException):
     status_code = status.HTTP_409_CONFLICT
     default_detail = 'لا يمكن إرسال توصيف جديد في حالة المقرر الحالية.'
     default_code = 'specification_conflict'
-
-
-class SubmissionDecisionConflict(APIException):
-    status_code = status.HTTP_409_CONFLICT
-    default_detail = 'اتُّخذ قرار على النسخة أو لم تعد هي النسخة الحالية.'
-    default_code = 'submission_decision_conflict'
 
 
 class CourseSpecificationAccessMixin:
@@ -172,17 +167,18 @@ class CourseSpecificationView(
                     )
 
                 values = serializer.validated_data
-                submission = SpecSubmission.objects.create(
-                    course=course,
-                    cycle_no=cycle_no,
-                    attempt_no=attempt_no,
-                    author=request.user,
-                    knowledge_measure=values['knowledge_measure'],
-                    skill_measure=values['skill_measure'],
-                    competency_measure=values['competency_measure'],
-                    teaching_method=values['teaching_method'],
-                    exam_template=values['exam_template'],
-                )
+                with _allow_submission_workflow_write():
+                    submission = SpecSubmission.objects.create(
+                        course=course,
+                        cycle_no=cycle_no,
+                        attempt_no=attempt_no,
+                        author=request.user,
+                        knowledge_measure=values['knowledge_measure'],
+                        skill_measure=values['skill_measure'],
+                        competency_measure=values['competency_measure'],
+                        teaching_method=values['teaching_method'],
+                        exam_template=values['exam_template'],
+                    )
 
                 for outcome in values['outcomes']:
                     SpecOutcome.objects.create(
@@ -310,55 +306,12 @@ class SubmissionDecisionView(APIView):
             serializer = SpecSubmissionRejectSerializer(data=request.data)
             serializer.is_valid(raise_exception=True)
             review_note = serializer.validated_data['review_note']
-        submission_ref = get_object_or_404(
-            SpecSubmission.objects.only('course_id'),
-            pk=submission_id,
+        submission = record_submission_decision(
+            submission_id=submission_id,
+            decision=self.decision_status,
+            reviewer=request.user,
+            review_note=review_note,
         )
-
-        with transaction.atomic():
-            course = get_object_or_404(
-                Course.objects.select_for_update().select_related('track').filter(
-                    deleted_at__isnull=True
-                ),
-                pk=submission_ref.course_id,
-            )
-            submission = get_object_or_404(
-                SpecSubmission.objects.select_for_update(),
-                pk=submission_id,
-                course_id=course.pk,
-            )
-
-            if course.track.reviewer_id != request.user.pk:
-                raise PermissionDenied(
-                    'لا يمكنك مراجعة توصيف مقرر غير مسند إلى مسارك.'
-                )
-            if (
-                course.current_submission_id != submission.pk
-                or course.spec_state != SpecState.PENDING
-                or submission.status != SpecSubmissionStatus.SUBMITTED
-            ):
-                raise SubmissionDecisionConflict()
-
-            submission.status = self.decision_status
-            submission.decided_by = request.user
-            submission.decided_at = timezone.now()
-            update_fields = ['status', 'decided_by', 'decided_at']
-            if self.decision_status == SpecSubmissionStatus.REJECTED:
-                submission.review_note = review_note
-                update_fields.append('review_note')
-            submission.save(update_fields=update_fields)
-
-            course.spec_state = (
-                SpecState.ACCEPTED
-                if self.decision_status == SpecSubmissionStatus.ACCEPTED
-                else SpecState.REJECTED
-            )
-            course_fields = ['spec_state']
-            if self.decision_status == SpecSubmissionStatus.ACCEPTED:
-                course.accepted_submission = submission
-                course_fields.append('accepted_submission')
-            course.save(update_fields=course_fields)
-
         return Response(
             SpecSubmissionDecisionReadSerializer(submission).data,
             status=status.HTTP_200_OK,

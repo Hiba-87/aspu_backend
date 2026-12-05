@@ -8,6 +8,8 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from accounts.models import AcademicProfile, CustomUser, Role
 from assignments.models import AssignmentType, CourseTeacher
 from descriptions.models import SpecSubmission, SpecSubmissionStatus
+from descriptions.services import record_submission_decision
+from descriptions.workflow_context import _allow_submission_workflow_write
 
 from .models import (
     College,
@@ -106,16 +108,16 @@ class CollegeListCreateAPITests(APITestCase):
         self.assertEqual(response.status_code, 403)
         self.assertFalse(College.objects.filter(name='كلية غير مصرح بها').exists())
 
-    def test_admin_can_manage_colleges_with_password_change_pending(self):
+    def test_admin_with_password_change_pending_cannot_manage_colleges(self):
         admin = self.authenticate_as(['admin'], must_change_password=True)
 
         response = self.client.get(self.url)
-        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.status_code, 403, response.data)
         create_response = self.client.post(
             self.url, {'name': 'كلية مرفوضة'}, format='json'
         )
-        self.assertEqual(create_response.status_code, 201, create_response.data)
-        self.assertTrue(College.objects.filter(name='كلية مرفوضة').exists())
+        self.assertEqual(create_response.status_code, 403, create_response.data)
+        self.assertFalse(College.objects.filter(name='كلية مرفوضة').exists())
         admin.refresh_from_db()
         self.assertTrue(admin.must_change_password)
         self.assertTrue(admin.check_password('test-password'))
@@ -278,8 +280,6 @@ class CourseAPITests(APITestCase):
             name='مقرر البروفايل',
             department=department,
             prerequisite=prerequisite,
-            spec_state=SpecState.REJECTED,
-            cycle_no=2,
         )
         CourseTeacher.objects.create(
             course=course,
@@ -293,40 +293,66 @@ class CourseAPITests(APITestCase):
             assignment_type=AssignmentType.VIEWER,
             assigned_by=admin,
         )
-        accepted = SpecSubmission.objects.create(
-            course=course,
-            cycle_no=1,
-            attempt_no=1,
-            author=responsible,
-            knowledge_measure='اختبار المعرفة',
-            skill_measure='اختبار المهارة',
-            competency_measure='تقييم الكفاية',
-            teaching_method='طريقة التدريس',
-            exam_template='قالب الامتحان',
-            status=SpecSubmissionStatus.ACCEPTED,
+        reviewer_role, _ = Role.objects.get_or_create(
+            code='reviewer', defaults={'name': 'مراجع'}
         )
-        current = SpecSubmission.objects.create(
-            course=course,
-            cycle_no=2,
-            attempt_no=1,
-            author=responsible,
-            knowledge_measure='قياس معرفة محدث',
-            skill_measure='قياس مهارة محدث',
-            competency_measure='قياس كفاية محدث',
-            teaching_method='طريقة تدريس محدثة',
-            exam_template='قالب محدث',
-            status=SpecSubmissionStatus.REJECTED,
-            review_note='توضيح مطلوب',
+        reviewer = CustomUser.objects.create_user(
+            username='course-profile-reviewer',
+            password='test-password',
+            full_name='المراجع',
         )
+        reviewer.roles.add(reviewer_role)
+        self.track.reviewer = reviewer
+        self.track.save(update_fields=('reviewer',))
+
+        with _allow_submission_workflow_write():
+            accepted = SpecSubmission.objects.create(
+                course=course,
+                cycle_no=1,
+                attempt_no=1,
+                author=responsible,
+                knowledge_measure='اختبار المعرفة',
+                skill_measure='اختبار المهارة',
+                competency_measure='تقييم الكفاية',
+                teaching_method='طريقة التدريس',
+                exam_template='قالب الامتحان',
+            )
+        course.current_submission = accepted
+        course.spec_state = SpecState.PENDING
+        course.cycle_no = 1
+        course.save(update_fields=('current_submission', 'spec_state', 'cycle_no'))
+        record_submission_decision(
+            submission_id=accepted.pk,
+            decision=SpecSubmissionStatus.ACCEPTED,
+            reviewer=reviewer,
+        )
+        with _allow_submission_workflow_write():
+            current = SpecSubmission.objects.create(
+                course=course,
+                cycle_no=2,
+                attempt_no=1,
+                author=responsible,
+                knowledge_measure='قياس معرفة محدث',
+                skill_measure='قياس مهارة محدث',
+                competency_measure='قياس كفاية محدث',
+                teaching_method='طريقة تدريس محدثة',
+                exam_template='قالب محدث',
+            )
         course.current_submission = current
-        course.accepted_submission = accepted
+        course.spec_state = SpecState.PENDING
+        course.cycle_no = 2
         course.save(
             update_fields=(
                 'current_submission',
-                'accepted_submission',
                 'spec_state',
                 'cycle_no',
             )
+        )
+        record_submission_decision(
+            submission_id=current.pk,
+            decision=SpecSubmissionStatus.REJECTED,
+            reviewer=reviewer,
+            review_note='توضيح مطلوب',
         )
 
         response = self.client.get(
@@ -526,14 +552,15 @@ class CourseAPITests(APITestCase):
         course.refresh_from_db()
         self.assertIsNone(course.deleted_at)
 
-    def test_admin_can_manage_courses_without_changing_password_first(self):
+    def test_admin_with_password_change_pending_cannot_manage_courses(self):
         admin = self.authenticate_as(['admin'], must_change_password=True)
 
         response = self.client.post(
             self.list_url, self.course_payload(), format='json'
         )
 
-        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertEqual(Course.objects.count(), 0)
         admin.refresh_from_db()
         self.assertTrue(admin.must_change_password)
         self.assertTrue(admin.check_password('test-password'))
@@ -961,14 +988,15 @@ class TrackAPITests(APITestCase):
         track.refresh_from_db()
         self.assertEqual(track.name, 'مسار محمي')
 
-    def test_admin_can_manage_tracks_without_changing_password_first(self):
+    def test_admin_with_password_change_pending_cannot_manage_tracks(self):
         admin = self.authenticate_as(['admin'], must_change_password=True)
 
         response = self.client.post(
             self.list_url, self.track_payload(), format='json'
         )
 
-        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertEqual(Track.objects.count(), 0)
         admin.refresh_from_db()
         self.assertTrue(admin.must_change_password)
         self.assertTrue(admin.check_password('test-password'))
@@ -1012,12 +1040,12 @@ class CourseLevelListAPITests(APITestCase):
 
         self.assertEqual(response.status_code, 403)
 
-    def test_admin_is_not_blocked_by_password_change_requirement(self):
+    def test_admin_with_password_change_pending_is_blocked(self):
         self.authenticate_as(['admin'], must_change_password=True)
 
         response = self.client.get(self.url)
 
-        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.status_code, 403, response.data)
 
 
 class ReviewerAssignmentAPITests(APITestCase):
@@ -1044,7 +1072,7 @@ class ReviewerAssignmentAPITests(APITestCase):
             'reviewer-assignment-admin',
             'مدير النظام',
             (self.admin_role,),
-            must_change_password=True,
+            must_change_password=False,
         )
         self.reviewer = self.create_user(
             'track-reviewer', 'المراجع الأول',
@@ -1364,14 +1392,16 @@ class ReviewerAssignmentAPITests(APITestCase):
         )
         self.assertEqual(self.client.delete(detail_url).status_code, 403)
 
-    def test_admin_is_not_blocked_by_password_change_requirement(self):
+    def test_admin_with_password_change_pending_is_blocked(self):
+        self.admin.must_change_password = True
+        self.admin.save(update_fields=('must_change_password',))
         self.client.force_authenticate(user=self.admin)
 
         response = self.client.post(
             self.list_url, self.payload(), format='json'
         )
 
-        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.status_code, 403, response.data)
 
 
 
@@ -2137,17 +2167,18 @@ class StudentOutcomeAPITests(APITestCase):
         course = Course.objects.create(
             code='CS-SO', name='مقرر SO', college=self.college1, track=track, level=level
         )
-        submission = SpecSubmission.objects.create(
-            course=course,
-            cycle_no=1,
-            attempt_no=1,
-            author=self.doctor1,
-            knowledge_measure='اختبار',
-            skill_measure='مشروع',
-            competency_measure='تقييم',
-            teaching_method='محاضرة',
-            exam_template='قالب',
-        )
+        with _allow_submission_workflow_write():
+            submission = SpecSubmission.objects.create(
+                course=course,
+                cycle_no=1,
+                attempt_no=1,
+                author=self.doctor1,
+                knowledge_measure='اختبار',
+                skill_measure='مشروع',
+                competency_measure='تقييم',
+                teaching_method='محاضرة',
+                exam_template='قالب',
+            )
         SpecSoLink.objects.create(
             submission=submission,
             outcome=self.so1,
