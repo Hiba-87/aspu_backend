@@ -26,6 +26,10 @@ config/settings.local.py
 *.db
 *.db-*
 
+# Static and media outputs
+staticfiles/
+media/
+
 # Editor and operating-system files
 .vscode/
 .idea/
